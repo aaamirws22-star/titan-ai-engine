@@ -24,6 +24,7 @@ import subprocess
 import tempfile
 import time
 
+import asyncio
 import base64
 
 import httpx
@@ -244,6 +245,19 @@ async def _run_doc_job(body: dict):
         error = str(e)[:300]
     payload = {"sessionId": session_id}
     if reply:
+        # Stage 2: formatting — the text is ready. Tell the Worker so
+        # the page shows "متن PDF آماده شد، دارم روی فونت و تدوین کار
+        # می‌کنم…", then post the finished doc a moment later.
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                await client.post(
+                    callback_url,
+                    headers={"Content-Type": "application/json", "x-relay-key": relay_key},
+                    json={"sessionId": session_id, "status": "formatting"},
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(2)
         payload["reply"] = reply
         payload["via"] = via
     else:
