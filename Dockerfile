@@ -25,4 +25,5 @@ RUN python -c "from faster_whisper import WhisperModel; WhisperModel('tiny', dow
 COPY app.py .
 
 EXPOSE 8000
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+# Railway assigns the port via $PORT; fall back to 8000 locally.
+CMD ["sh", "-c", "uvicorn app:app --host 0.0.0.0 --port ${PORT:-8000}"]
