@@ -12,6 +12,7 @@ only; this service has no timeout problem and has real system tools
 | GET | /health | `{"ok": true}` |
 | POST | /extract | multipart file (pdf/docx/pptx/txt) → `{"ok": true, "text": ..., "chars": N}` |
 | POST | /chat | `{provider: xkiro\|coarena, model, messages, max_tokens, api_key}` → `{"ok": true, "reply": ...}` (60s timeout, no 5s cap) |
+| POST | /doc | background doc generation: `{sessionId, prompt, system, history, attachment?, xkiro_key, coarena_keys, callback_url, relay_key}` → `{"ok": true, "accepted": true}` immediately; the doc is generated in a BackgroundTask (best models, 60s each) and POSTed to `callback_url` (the Worker's `/api/doc-result`) with `x-relay-key` |
 | POST | /image | `{prompt, api_key, model?}` → SenseNova async job, polled here → `{"ok": true, "image": url}` |
 | POST | /voice/transcribe | multipart audio → faster-whisper tiny (fa) → `{"ok": true, "text": ...}` |
 

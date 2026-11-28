@@ -24,8 +24,10 @@ import subprocess
 import tempfile
 import time
 
+import base64
+
 import httpx
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
 RELAY_KEY = os.environ.get("RELAY_KEY", "")
@@ -116,6 +118,154 @@ async def chat(body: dict, x_relay_key: str | None = Header(default=None)):
     if not reply or not str(reply).strip():
         return JSONResponse({"ok": False, "error": "empty reply"}, status_code=502)
     return {"ok": True, "reply": str(reply)}
+
+
+# ---------------------------------------------------------------- doc (background)
+# The Cloudflare Worker cannot run a long doc generation in the
+# background reliably (its waitUntil is cut off on the free plan), so
+# the Worker kicks the job off here and the page polls the Worker.
+# POST /doc returns immediately (202); the generation runs in a
+# BackgroundTask (each model gets up to 60s) and POSTs the finished
+# doc back to the Worker's /api/doc-result with the shared relay key.
+# The Worker passes: sessionId, prompt, system (DOC_SYSTEM), history,
+# an optional binary attachment (extracted here first), the provider
+# keys, and callback_url + relay_key for the POST-back.
+DOC_BG_MODELS = [
+    ("coarena", "gemini-3-8-flash"),
+    ("xkiro", "qwen/qwen3.8-max:free"),
+    ("coarena", "gpt-6-luna"),
+    ("coarena", "deepseek-v4-1-flash-1017"),
+    ("xkiro", "cohere/command-a-plus"),
+]
+
+
+def _extract_bytes(data: bytes, name: str) -> str:
+    name = (name or "").lower()
+    if name.endswith(".pdf"):
+        import pdfplumber
+
+        with pdfplumber.open(io.BytesIO(data)) as pdf:
+            return "\n".join((p.extract_text() or "") for p in pdf.pages)
+    if name.endswith(".docx"):
+        from docx import Document
+
+        doc = Document(io.BytesIO(data))
+        return "\n".join(p.text for p in doc.paragraphs)
+    if name.endswith(".pptx"):
+        from pptx import Presentation
+
+        prs = Presentation(io.BytesIO(data))
+        parts = []
+        for slide in prs.slides:
+            for shape in slide.shapes:
+                if shape.has_text_frame:
+                    parts.append(shape.text_frame.text)
+        return "\n".join(parts)
+    if name.endswith((".txt", ".md", ".csv")):
+        return data.decode("utf-8", errors="ignore")
+    raise ValueError("unsupported file type")
+
+
+async def _run_doc_job(body: dict):
+    session_id = body.get("sessionId")
+    callback_url = body.get("callback_url")
+    relay_key = body.get("relay_key") or RELAY_KEY
+    system = body.get("system") or ""
+    prompt = body.get("prompt") or ""
+    history = body.get("history") or []
+    xkiro_key = body.get("xkiro_key") or ""
+    coarena_keys = body.get("coarena_keys") or []
+    reply = None
+    via = None
+    error = None
+    # Build the messages. A binary attachment is extracted here first;
+    # a text attachment (or none) is appended as context.
+    try:
+        att = body.get("attachment")
+        ctx_text = ""
+        if att and isinstance(att, dict) and att.get("data"):
+            raw = base64.b64decode(att["data"])
+            mime = (att.get("mime") or "").lower()
+            name = att.get("name") or "file"
+            if mime in ("application/pdf", "application/msword",
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        "application/vnd.ms-powerpoint",
+                        "application/vnd.openxmlformats-officedocument.presentationml.presentation"):
+                ctx_text = _extract_bytes(raw, name).strip()
+            elif mime.startswith("text/") or name.lower().endswith((".txt", ".md", ".csv")):
+                ctx_text = raw.decode("utf-8", errors="ignore").strip()
+            if not ctx_text:
+                raise ValueError("could not read the attached file")
+        messages = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        for h in history:
+            role = h.get("role")
+            parts = h.get("parts") or []
+            text = parts[0].get("text") if parts and isinstance(parts[0], dict) else ""
+            if role in ("user", "model") and text:
+                messages.append({"role": "user" if role == "user" else "assistant", "content": text})
+        user_content = prompt
+        if ctx_text:
+            user_content = prompt + "\n\n[متن فایل پیوست:]\n" + ctx_text
+        messages.append({"role": "user", "content": user_content})
+        # Try the best models in order, up to 60s each.
+        ci = 0
+        for provider, model in DOC_BG_MODELS:
+            if provider == "coarena":
+                if not coarena_keys:
+                    continue
+                api_key = coarena_keys[ci % len(coarena_keys)]
+                ci += 1
+            else:
+                api_key = xkiro_key
+            if not api_key:
+                continue
+            base = XKIRO_URL if provider == "xkiro" else COARENA_URL
+            try:
+                async with httpx.AsyncClient(timeout=60.0) as client:
+                    r = await client.post(
+                        base + "/chat/completions",
+                        headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key},
+                        json={"model": model, "messages": messages, "max_tokens": 8192, "temperature": 0.7},
+                    )
+                if r.status_code == 200:
+                    data = r.json()
+                    text = data["choices"][0]["message"]["content"]
+                    if text and str(text).strip():
+                        reply = str(text)
+                        via = model
+                        break
+            except Exception:  # noqa: BLE001
+                continue
+        if not reply:
+            error = "ساخت سند ناموفق بود."
+    except Exception as e:  # noqa: BLE001
+        error = str(e)[:300]
+    payload = {"sessionId": session_id}
+    if reply:
+        payload["reply"] = reply
+        payload["via"] = via
+    else:
+        payload["error"] = error or "ساخت سند ناموفق بود."
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            await client.post(
+                callback_url,
+                headers={"Content-Type": "application/json", "x-relay-key": relay_key},
+                json=payload,
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@app.post("/doc")
+async def doc(body: dict, background_tasks: BackgroundTasks, x_relay_key: str | None = Header(default=None)):
+    _check_key(x_relay_key)
+    if not body.get("sessionId") or not body.get("prompt") or not body.get("callback_url"):
+        return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+    background_tasks.add_task(_run_doc_job, body)
+    return {"ok": True, "accepted": True}
 
 
 # ---------------------------------------------------------------- image
