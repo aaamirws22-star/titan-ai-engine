@@ -78,18 +78,7 @@ async def extract(file: UploadFile = File(...), x_relay_key: str | None = Header
         elif name.endswith((".txt", ".md", ".csv")):
             text = data.decode("utf-8", errors="ignore")
         else:
-            # LibreOffice fallback: convert anything Office-like to txt.
-            with tempfile.TemporaryDirectory() as d:
-                src = os.path.join(d, "in" + os.path.splitext(name)[1])
-                with open(src, "wb") as f:
-                    f.write(data)
-                subprocess.run(
-                    ["libreoffice", "--headless", "--convert-to", "txt", "--outdir", d, src],
-                    capture_output=True, timeout=60, check=False,
-                )
-                out = os.path.join(d, "in.txt")
-                if os.path.exists(out):
-                    text = open(out, encoding="utf-8", errors="ignore").read()
+            return JSONResponse({"ok": False, "error": "unsupported file type"}, status_code=400)
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=500)
     text = (text or "").strip()
