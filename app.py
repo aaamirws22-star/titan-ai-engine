@@ -399,12 +399,71 @@ async def transcribe(file: UploadFile = File(...), x_relay_key: str | None = Hea
 # traceback — a Tk window has nowhere to appear on the server.
 GUI_MODULES = ("tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6", "pygame", "kivy", "turtle")
 GUI_IMPORT_RE = re.compile(r"^\s*(?:import|from)\s+(" + "|".join(GUI_MODULES) + r")\b", re.M)
+# Shown when a GUI program is previewed: the user sees what it looks
+# like, but cannot interact with it here — to actually use it they
+# must run the code on a desktop (Titan 2026-11-29).
+GUI_PREVIEW_MSG = (
+    "[این فقط پیش‌نمایش ظاهر برنامه‌ست — اینجا نمی‌توانی با آن کار کنی، فقط می‌توانی ببینی چه شکلی است. "
+    "برای اینکه واقعاً کار کند، باید کد را روی دسکتاپ اجرا کنی، "
+    "یا دکمه‌ی «ساخت نسخه‌ی وب» را بزن تا هوش مصنوعی همین را به‌صورت HTML بسازد.]"
+)
 GUI_MSG = (
     "[این کد از کتابخانه‌ی گرافیکی «{lib}» استفاده می‌کند. "
-    "برنامه‌های گرافیکی (پنجره‌ی دسکتاپ) روی سرور صفحه‌نمایش ندارند و نمی‌توانند اجرا شوند. "
-    "اگر می‌خواهی نتیجه را ببینی، از مدل بخواه همان برنامه را به‌صورت صفحه‌ی وب (HTML) بسازد، "
-    "یا کد را روی کامپیوتر خودت اجرا کن.]"
+    "اینجا نمی‌توانی از آن استفاده کنی، ولی می‌توانی ظاهر برنامه را ببینی. "
+    "برای اینکه واقعاً کار کند، باید کد را روی دسکتاپ اجرا کنی.]"
 )
+
+
+def _run_gui_preview(code: str, workdir: str):
+    """Run GUI code under a virtual display and screenshot it.
+
+    Returns (image_b64, stdout, stderr, exit_code). The code runs
+    under Xvfb (:99); if it exits within 3s its own output is
+    returned (error or a plain script). Otherwise the virtual display
+    is screenshotted with scrot, the process is killed, and the PNG
+    (base64) is returned — a preview of what the program looks like.
+    """
+    src = os.path.join(workdir, "main.py")
+    with open(src, "w", encoding="utf-8") as f:
+        f.write(code)
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHONUNBUFFERED": "1", "HOME": workdir, "DISPLAY": ":99"}
+    xvfb = None
+    proc = None
+    try:
+        xvfb = subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1024x768x24"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.0)  # let the virtual display come up
+        proc = subprocess.Popen(["python3", "-I", src], cwd=workdir, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            out, err = proc.communicate(timeout=3.0)
+            return None, (out or "")[:4000], (err or "")[:4000], proc.returncode
+        except subprocess.TimeoutExpired:
+            pass
+        shot = os.path.join(workdir, "shot.png")
+        try:
+            subprocess.run(["scrot", shot], env=env, timeout=10, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:  # noqa: BLE001
+            shot = None
+        image_b64 = None
+        if shot and os.path.exists(shot):
+            with open(shot, "rb") as f:
+                raw = f.read()
+            if raw:
+                image_b64 = base64.b64encode(raw).decode("ascii")
+        return image_b64, "", "", None
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+        if xvfb is not None:
+            try:
+                xvfb.terminate()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 @app.post("/run")
@@ -420,13 +479,26 @@ async def run_code(body: dict, x_relay_key: str | None = Header(default=None)):
         return JSONResponse({"ok": False, "error": "code too long (max 20000 chars)"}, status_code=400)
     gui = GUI_IMPORT_RE.search(code)
     if gui:
-        return {
-            "ok": True,
-            "stdout": "",
-            "stderr": GUI_MSG.format(lib=gui.group(1)),
-            "exitCode": 1,
-            "timedOut": False,
-        }
+        lib = gui.group(1)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                image_b64, out, err, code_ret = _run_gui_preview(code, d)
+                if image_b64:
+                    return {
+                        "ok": True,
+                        "stdout": "",
+                        "stderr": GUI_PREVIEW_MSG,
+                        "image": image_b64,
+                        "exitCode": None,
+                        "timedOut": False,
+                    }
+                # No screenshot: the program exited quickly, so return
+                # its own output (an error, or a plain script).
+                if out or err:
+                    return {"ok": True, "stdout": out, "stderr": err, "exitCode": code_ret, "timedOut": False}
+                return {"ok": True, "stdout": "", "stderr": GUI_MSG.format(lib=lib), "exitCode": 1, "timedOut": False}
+        except Exception:  # noqa: BLE001
+            return {"ok": True, "stdout": "", "stderr": GUI_MSG.format(lib=lib), "exitCode": 1, "timedOut": False}
     try:
         timeout = float(body.get("timeout") or 10)
     except Exception:  # noqa: BLE001

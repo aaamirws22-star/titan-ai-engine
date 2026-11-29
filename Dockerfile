@@ -10,10 +10,19 @@ WORKDIR /app
 # LibreOffice was removed: it made the Docker build too large/slow
 # for the Railway trial plan and the build kept failing. Doc
 # extraction for PDF/DOCX/PPTX/TXT works without it.
+# xvfb + tk + scrot (Titan 2026-11-29): GUI preview for the Live
+# Canvas — tkinter/PyQt code runs under a virtual display (Xvfb) and
+# is screenshotted (scrot) so the user sees what the program looks
+# like; tk provides the libtk/libtcl runtime the Python tkinter
+# module needs (without it, `import tkinter` fails with
+# "libtk8.6.so: cannot open shared object file").
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     poppler-utils \
     curl \
+    xvfb \
+    tk \
+    scrot \
   && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
