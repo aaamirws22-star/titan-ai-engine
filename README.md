@@ -15,6 +15,7 @@ only; this service has no timeout problem and has real system tools
 | POST | /doc | background doc generation: `{sessionId, prompt, system, history, attachment?, xkiro_key, coarena_keys, callback_url, relay_key}` → `{"ok": true, "accepted": true}` immediately; the doc is generated in a BackgroundTask (best models, 60s each) and POSTed to `callback_url` (the Worker's `/api/doc-result`) with `x-relay-key` |
 | POST | /image | `{prompt, api_key, model?}` → SenseNova async job, polled here → `{"ok": true, "image": url}` |
 | POST | /voice/transcribe | multipart audio → faster-whisper tiny (fa) → `{"ok": true, "text": ...}` |
+| POST | /run | sandboxed Python: `{code, lang: "python", timeout?}` → `{"ok": true, "stdout": ..., "stderr": ..., "exitCode": N, "timedOut": bool}` (10s default, max 15s; 256 MB cap; clean env; empty temp dir) |
 
 Provider API keys (xKiro / CoArena) are passed per request in the
 JSON body and are never stored on Railway. The relay key is the
@@ -28,8 +29,9 @@ KV as `railway-relay-key`.
    value in the Worker's KV as `railway-relay-key`.
 3. Generate a public domain for the service
    (`https://<service>-production.up.railway.app`).
-4. The Worker calls it for /extract, /chat (slow models), /image and
-   /voice/transcribe, falling back to Netlify/direct when it is down.
+4. The Worker calls it for /extract, /chat (slow models), /image,
+   /voice/transcribe and /run (sandboxed Python), falling back to
+   Netlify/direct when it is down.
 
 ## Local test
 

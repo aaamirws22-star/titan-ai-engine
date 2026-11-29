@@ -11,6 +11,10 @@ Functions cannot (10s timeout, Node.js only, no system binaries):
                  polled here instead of a Netlify Background Function).
   - /voice/transcribe : speech-to-text with faster-whisper (tiny,
                  CPU int8) + ffmpeg for audio conversion.
+  - /run      : sandboxed Python execution for the site's Live Canvas
+                 (Titan 2026-11-29): runs user code in a subprocess
+                 with a time limit, memory cap and clean environment,
+                 returns stdout / stderr only.
 
 Auth: every endpoint except /health requires the shared relay key in
 the `x-relay-key` header. The key is the RELAY_KEY env var (set per
@@ -372,5 +376,73 @@ async def transcribe(file: UploadFile = File(...), x_relay_key: str | None = Hea
             segments, _info = model.transcribe(wav, language="fa")
             text = " ".join(s.text.strip() for s in segments).strip()
         return {"ok": True, "text": text}
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=500)
+
+
+# ---------------------------------------------------------------- run
+# Live code execution for the site's Live Canvas (Titan 2026-11-29).
+# POST /run {code, lang, timeout} -> {ok, stdout, stderr, exitCode,
+# timedOut}. Python only for now (HTML/JS already runs in the
+# browser's sandboxed iframe; other languages come later).
+# Sandboxing: subprocess with a hard timeout, a 256 MB memory cap
+# (RLIMIT_AS) and a CPU cap, an isolated interpreter (python3 -I),
+# a clean environment (no secrets, no PYTHONPATH) and an empty temp
+# dir as cwd. Output is capped at 4000 chars so a chatty script
+# cannot hang the page. Note: this does NOT unshare the network
+# namespace — a script can still reach the internet from the
+# container; treat it as a trusted-user runner, not a public judge.
+@app.post("/run")
+async def run_code(body: dict, x_relay_key: str | None = Header(default=None)):
+    _check_key(x_relay_key)
+    code = body.get("code") or ""
+    lang = str(body.get("lang") or "python").lower()
+    if lang not in ("python", "py"):
+        return JSONResponse({"ok": False, "error": "only python is supported for now"}, status_code=400)
+    if not code.strip():
+        return JSONResponse({"ok": False, "error": "empty code"}, status_code=400)
+    if len(code) > 20000:
+        return JSONResponse({"ok": False, "error": "code too long (max 20000 chars)"}, status_code=400)
+    try:
+        timeout = float(body.get("timeout") or 10)
+    except Exception:  # noqa: BLE001
+        timeout = 10
+    timeout = max(1.0, min(timeout, 15.0))
+
+    def _limits():
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
+        cpu = int(timeout) + 2
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "main.py")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(code)
+            env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHONUNBUFFERED": "1", "HOME": d}
+            r = subprocess.run(
+                ["python3", "-I", src],
+                cwd=d, env=env, capture_output=True, text=True, timeout=timeout,
+                preexec_fn=_limits,
+            )
+            return {
+                "ok": True,
+                "stdout": (r.stdout or "")[:4000],
+                "stderr": (r.stderr or "")[:4000],
+                "exitCode": r.returncode,
+                "timedOut": False,
+            }
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout if isinstance(e.stdout, str) else ""
+        err = e.stderr if isinstance(e.stderr, str) else ""
+        return {
+            "ok": True,
+            "stdout": (out or "")[:4000],
+            "stderr": ((err or "") + "\n[زمان اجرا تمام شد]").strip()[:4000],
+            "exitCode": None,
+            "timedOut": True,
+        }
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=500)
