@@ -24,6 +24,7 @@ are passed per request in the JSON body, never stored here.
 """
 import io
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -392,6 +393,20 @@ async def transcribe(file: UploadFile = File(...), x_relay_key: str | None = Hea
 # cannot hang the page. Note: this does NOT unshare the network
 # namespace — a script can still reach the internet from the
 # container; treat it as a trusted-user runner, not a public judge.
+# GUI libraries cannot run on a headless server: they need a display
+# (and tkinter's C library is not even installed in the container).
+# Detect them early and return a clear message instead of a cryptic
+# traceback — a Tk window has nowhere to appear on the server.
+GUI_MODULES = ("tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6", "pygame", "kivy", "turtle")
+GUI_IMPORT_RE = re.compile(r"^\s*(?:import|from)\s+(" + "|".join(GUI_MODULES) + r")\b", re.M)
+GUI_MSG = (
+    "[این کد از کتابخانه‌ی گرافیکی «{lib}» استفاده می‌کند. "
+    "برنامه‌های گرافیکی (پنجره‌ی دسکتاپ) روی سرور صفحه‌نمایش ندارند و نمی‌توانند اجرا شوند. "
+    "اگر می‌خواهی نتیجه را ببینی، از مدل بخواه همان برنامه را به‌صورت صفحه‌ی وب (HTML) بسازد، "
+    "یا کد را روی کامپیوتر خودت اجرا کن.]"
+)
+
+
 @app.post("/run")
 async def run_code(body: dict, x_relay_key: str | None = Header(default=None)):
     _check_key(x_relay_key)
@@ -403,6 +418,15 @@ async def run_code(body: dict, x_relay_key: str | None = Header(default=None)):
         return JSONResponse({"ok": False, "error": "empty code"}, status_code=400)
     if len(code) > 20000:
         return JSONResponse({"ok": False, "error": "code too long (max 20000 chars)"}, status_code=400)
+    gui = GUI_IMPORT_RE.search(code)
+    if gui:
+        return {
+            "ok": True,
+            "stdout": "",
+            "stderr": GUI_MSG.format(lib=gui.group(1)),
+            "exitCode": 1,
+            "timedOut": False,
+        }
     try:
         timeout = float(body.get("timeout") or 10)
     except Exception:  # noqa: BLE001
