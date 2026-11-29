@@ -31,6 +31,7 @@ import time
 
 import asyncio
 import base64
+from urllib.parse import quote
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, File, Header, HTTPException, UploadFile
@@ -39,6 +40,9 @@ from fastapi.responses import JSONResponse
 RELAY_KEY = os.environ.get("RELAY_KEY", "")
 XKIRO_URL = "https://api.xkiro.com/v1"
 COARENA_URL = "https://coarena.ai/api/v1"
+GROQ_URL = "https://api.groq.com/openai/v1"
+OPENROUTER_URL = "https://openrouter.ai/api/v1"
+POLLINATIONS_TEXT_URL = "https://text.pollinations.ai"
 
 app = FastAPI(title="titan-ai-engine")
 
@@ -102,14 +106,66 @@ async def chat(body: dict, x_relay_key: str | None = Header(default=None)):
     messages = body.get("messages")
     api_key = body.get("api_key")
     max_tokens = int(body.get("max_tokens") or 4000)
-    if provider not in ("xkiro", "coarena") or not model or not messages or not api_key:
+    if provider not in ("xkiro", "coarena", "pollinations", "groq", "openrouter") or not model or not messages:
         return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
-    base = XKIRO_URL if provider == "xkiro" else COARENA_URL
+    if provider != "pollinations" and not api_key:
+        return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+    # Pollinations text is keyless and has no OpenAI-compatible POST
+    # that works reliably, so flatten the messages into one prompt
+    # and use the GET endpoint (proven live). URL length is capped
+    # by truncating the prompt.
+    if provider == "pollinations":
+        parts = []
+        for m in messages:
+            role = (m.get("role") or "user").lower()
+            content = m.get("content")
+            if isinstance(content, list):
+                content = " ".join(
+                    str(p.get("text") or "") for p in content if isinstance(p, dict)
+                )
+            content = str(content or "").strip()
+            if not content:
+                continue
+            if role == "system":
+                parts.append(content)
+            elif role == "assistant":
+                parts.append("Assistant: " + content)
+            else:
+                parts.append("User: " + content)
+        prompt = "\n".join(parts).strip()
+        if not prompt:
+            return JSONResponse({"ok": False, "error": "empty prompt"}, status_code=400)
+        prompt = prompt[:6000]
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                r = await client.get(
+                    POLLINATIONS_TEXT_URL + "/" + quote(prompt) + "?model=" + quote(str(model)),
+                    headers={"User-Agent": "Mozilla/5.0"},
+                )
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=502)
+        if r.status_code != 200:
+            return JSONResponse({"ok": False, "error": f"HTTP {r.status_code}", "detail": r.text[:300]}, status_code=502)
+        reply = r.text.strip()
+        if not reply:
+            return JSONResponse({"ok": False, "error": "empty reply"}, status_code=502)
+        return {"ok": True, "reply": reply}
+    bases = {
+        "xkiro": XKIRO_URL,
+        "coarena": COARENA_URL,
+        "groq": GROQ_URL,
+        "openrouter": OPENROUTER_URL,
+    }
+    base = bases[provider]
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + api_key}
+    if provider == "openrouter":
+        headers["HTTP-Referer"] = "https://ai.imtitan.dpdns.org"
+        headers["X-Title"] = "Titan AI"
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
             r = await client.post(
                 base + "/chat/completions",
-                headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key},
+                headers=headers,
                 json={"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0.7},
             )
     except Exception as e:  # noqa: BLE001
@@ -124,6 +180,183 @@ async def chat(body: dict, x_relay_key: str | None = Header(default=None)):
     if not reply or not str(reply).strip():
         return JSONResponse({"ok": False, "error": "empty reply"}, status_code=502)
     return {"ok": True, "reply": str(reply)}
+
+
+# ---------------------------------------------------------------- convert
+# Turn a markdown document (the AI's reply text) into a real binary
+# file: PowerPoint (.pptx, python-pptx) or Excel (.xlsx, openpyxl).
+# The Worker calls this from POST /api/convert and the page downloads
+# the returned base64 as a file. Parsing is defensive: any markdown
+# shape must produce a valid file, never a crash.
+def _md_lines(text: str):
+    return [ln.rstrip() for ln in (text or "").split("\n")]
+
+
+def _clean_md(text: str) -> str:
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text or "")
+    text = re.sub(r"__([^_]+)__", r"\1", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    return text.strip()
+
+
+def _md_to_pptx(text: str, title: str) -> bytes:
+    from pptx import Presentation
+    from pptx.util import Inches, Pt
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.33)
+    prs.slide_height = Inches(7.5)
+    blank = prs.slide_layouts[6]
+
+    def add_slide(heading: str, bullets: list[str], is_title: bool = False):
+        slide = prs.slides.add_slide(blank)
+        if is_title:
+            box = slide.shapes.add_textbox(Inches(0.7), Inches(2.6), Inches(11.9), Inches(1.2))
+            tf = box.text_frame
+            tf.word_wrap = True
+            p = tf.paragraphs[0]
+            p.text = heading
+            p.font.size = Pt(40)
+            p.font.bold = True
+            if title and heading != title:
+                sub = slide.shapes.add_textbox(Inches(0.7), Inches(4.0), Inches(11.9), Inches(0.8))
+                stf = sub.text_frame
+                stf.word_wrap = True
+                sp = stf.paragraphs[0]
+                sp.text = title
+                sp.font.size = Pt(20)
+            return
+        hbox = slide.shapes.add_textbox(Inches(0.7), Inches(0.4), Inches(11.9), Inches(0.9))
+        htf = hbox.text_frame
+        htf.word_wrap = True
+        hp = htf.paragraphs[0]
+        hp.text = heading
+        hp.font.size = Pt(28)
+        hp.font.bold = True
+        if bullets:
+            bbox = slide.shapes.add_textbox(Inches(0.9), Inches(1.5), Inches(11.5), Inches(5.4))
+            btf = bbox.text_frame
+            btf.word_wrap = True
+            for i, b in enumerate(bullets):
+                p = btf.paragraphs[0] if i == 0 else btf.add_paragraph()
+                p.text = b
+                p.font.size = Pt(18)
+                p.space_after = Pt(8)
+                p.level = 0
+
+    slides: list[tuple[str, list[str]]] = []
+    cur_head = ""
+    cur_bullets: list[str] = []
+    doc_title = (title or "").strip()
+    for ln in _md_lines(text):
+        s = ln.strip()
+        if s.startswith("# "):
+            if cur_head or cur_bullets:
+                slides.append((cur_head, cur_bullets))
+            cur_head = _clean_md(s[2:])
+            cur_bullets = []
+            if not doc_title:
+                doc_title = cur_head
+        elif s.startswith("## "):
+            if cur_head or cur_bullets:
+                slides.append((cur_head, cur_bullets))
+            cur_head = _clean_md(s[3:])
+            cur_bullets = []
+        elif s.startswith("### "):
+            cur_bullets.append(_clean_md(s[4:]))
+        elif s.startswith("- ") or s.startswith("* "):
+            cur_bullets.append(_clean_md(s[2:]))
+        elif re.match(r"^\d+[.)]\s+", s):
+            cur_bullets.append(_clean_md(re.sub(r"^\d+[.)]\s+", "", s)))
+        elif s:
+            cur_bullets.append(_clean_md(s))
+    if cur_head or cur_bullets:
+        slides.append((cur_head, cur_bullets))
+    if not slides:
+        slides = [(doc_title or "سند", [_clean_md(l) for l in _md_lines(text) if l.strip()][:20])]
+    add_slide(doc_title or slides[0][0] or "سند", [], is_title=True)
+    for head, bullets in slides:
+        # Split long bullet lists across slides so nothing overflows.
+        for i in range(0, max(1, len(bullets)), 8):
+            add_slide(head if i == 0 else head + " (ادامه)", bullets[i:i + 8])
+    out = io.BytesIO()
+    prs.save(out)
+    return out.getvalue()
+
+
+def _md_to_xlsx(text: str, title: str) -> bytes:
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "سند"
+    lines = _md_lines(text)
+    # Collect markdown tables first.
+    tables: list[list[list[str]]] = []
+    cur: list[list[str]] = []
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("|") and s.endswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if all(set(c) <= set("-: ") for c in cells):
+                continue  # separator row
+            cur.append(cells)
+        else:
+            if cur:
+                tables.append(cur)
+                cur = []
+    if cur:
+        tables.append(cur)
+    row = 1
+    if title:
+        ws.cell(row=row, column=1, value=_clean_md(title))
+        row += 2
+    if tables:
+        for ti, table in enumerate(tables):
+            if ti > 0:
+                row += 1
+            for r in table:
+                for ci, cell in enumerate(r, start=1):
+                    ws.cell(row=row, column=ci, value=_clean_md(cell))
+                row += 1
+    else:
+        for ln in lines:
+            s = _clean_md(ln)
+            if s:
+                ws.cell(row=row, column=1, value=s)
+                row += 1
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+@app.post("/convert")
+async def convert(body: dict, x_relay_key: str | None = Header(default=None)):
+    _check_key(x_relay_key)
+    fmt = (body.get("format") or "").lower()
+    text = body.get("text") or ""
+    title = (body.get("title") or "").strip() or "AI Document"
+    if fmt not in ("pptx", "xlsx") or not str(text).strip():
+        return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+    try:
+        if fmt == "pptx":
+            data = _md_to_pptx(str(text), title)
+            return {
+                "ok": True,
+                "filename": "ai-document.pptx",
+                "mime": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "data": base64.b64encode(data).decode(),
+            }
+        data = _md_to_xlsx(str(text), title)
+        return {
+            "ok": True,
+            "filename": "ai-document.xlsx",
+            "mime": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "data": base64.b64encode(data).decode(),
+        }
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=500)
 
 
 # ---------------------------------------------------------------- doc (background)
