@@ -520,6 +520,123 @@ async def doc(body: dict, background_tasks: BackgroundTasks, x_relay_key: str | 
     return {"ok": True, "accepted": True}
 
 
+# ---------------------------------------------------------------- chat-job
+# Background single-model chat (Titan 2026-11-30): a heavy answer can
+# take minutes, longer than one Worker request budget (~28s), so the
+# Worker kicks this off and the page polls /api/chat-status while the
+# model thinks. Same pattern as /doc. One provider+model per job
+# (the user's selected model); CoArena tries up to 2 keys.
+async def _run_chat_job(body: dict):
+    session_id = body.get("sessionId")
+    callback_url = body.get("callback_url")
+    relay_key = body.get("relay_key") or RELAY_KEY
+    provider = body.get("provider")
+    model = body.get("model")
+    messages = body.get("messages") or []
+    max_tokens = int(body.get("max_tokens") or 4000)
+    api_key = body.get("api_key") or ""
+    coarena_keys = body.get("coarena_keys") or []
+    reply = None
+    via = None
+    error = None
+    started = time.time()
+    try:
+        if provider not in ("xkiro", "coarena", "pollinations", "groq", "openrouter") or not model or not messages:
+            raise ValueError("bad chat job")
+        keys = coarena_keys[:2] if provider == "coarena" else [api_key]
+        if provider != "pollinations" and not any(keys):
+            raise ValueError("missing api key")
+        for key in keys:
+            if provider == "pollinations":
+                parts = []
+                for m in messages:
+                    role = (m.get("role") or "user").lower()
+                    content = m.get("content")
+                    if isinstance(content, list):
+                        content = " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+                    content = str(content or "").strip()
+                    if not content:
+                        continue
+                    if role == "system":
+                        parts.append(content)
+                    elif role == "assistant":
+                        parts.append("Assistant: " + content)
+                    else:
+                        parts.append("User: " + content)
+                prompt = "\n".join(parts).strip()[:6000]
+                if not prompt:
+                    raise ValueError("empty prompt")
+                try:
+                    async with httpx.AsyncClient(timeout=150.0) as client:
+                        r = await client.get(
+                            POLLINATIONS_TEXT_URL + "/" + quote(prompt) + "?model=" + quote(str(model)),
+                            headers={"User-Agent": "Mozilla/5.0"},
+                        )
+                    if r.status_code == 200 and r.text.strip():
+                        reply = r.text.strip()
+                        via = model
+                        break
+                    error = f"HTTP {r.status_code}"
+                except Exception as e:  # noqa: BLE001
+                    error = str(e)[:300]
+            else:
+                base = {"xkiro": XKIRO_URL, "coarena": COARENA_URL, "groq": GROQ_URL, "openrouter": OPENROUTER_URL}[provider]
+                headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key}
+                if provider == "openrouter":
+                    headers["HTTP-Referer"] = "https://ai.imtitan.dpdns.org"
+                    headers["X-Title"] = "Titan AI"
+                try:
+                    async with httpx.AsyncClient(timeout=150.0) as client:
+                        r = await client.post(
+                            base + "/chat/completions",
+                            headers=headers,
+                            json={"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0.7},
+                        )
+                    if r.status_code == 200:
+                        data = r.json()
+                        text = data["choices"][0]["message"]["content"]
+                        if text and str(text).strip():
+                            reply = str(text)
+                            via = model
+                            break
+                        error = "empty reply"
+                    else:
+                        error = f"HTTP {r.status_code}: " + r.text[:200]
+                except Exception as e:  # noqa: BLE001
+                    error = str(e)[:300]
+            if reply:
+                break
+        if not reply and not error:
+            error = "مدل پاسخی نداد."
+    except Exception as e:  # noqa: BLE001
+        error = str(e)[:300]
+    ms = int((time.time() - started) * 1000)
+    payload = {"sessionId": session_id, "ms": ms}
+    if reply:
+        payload["reply"] = reply
+        payload["via"] = via
+    else:
+        payload["error"] = error or "مدل پاسخی نداد."
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            await client.post(
+                callback_url,
+                headers={"Content-Type": "application/json", "x-relay-key": relay_key},
+                json=payload,
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@app.post("/chat-job")
+async def chat_job(body: dict, background_tasks: BackgroundTasks, x_relay_key: str | None = Header(default=None)):
+    _check_key(x_relay_key)
+    if not body.get("sessionId") or not body.get("provider") or not body.get("model") or not body.get("callback_url"):
+        return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+    background_tasks.add_task(_run_chat_job, body)
+    return {"ok": True, "accepted": True}
+
+
 # ---------------------------------------------------------------- image
 @app.post("/image")
 async def image(body: dict, x_relay_key: str | None = Header(default=None)):
