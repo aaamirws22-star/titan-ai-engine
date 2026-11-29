@@ -611,7 +611,7 @@ async def _run_chat_job(body: dict):
     except Exception as e:  # noqa: BLE001
         error = str(e)[:300]
     ms = int((time.time() - started) * 1000)
-    payload = {"sessionId": session_id, "ms": ms}
+    payload = {"sessionId": session_id, "ms": ms, "provider": provider}
     if reply:
         payload["reply"] = reply
         payload["via"] = via
