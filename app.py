@@ -448,24 +448,79 @@ async def _run_doc_job(body: dict):
         if ctx_text:
             user_content = prompt + "\n\n[متن فایل پیوست:]\n" + ctx_text
         messages.append({"role": "user", "content": user_content})
-        # Try the best models in order, up to 60s each.
-        ci = 0
+        # Try the models in order, up to 60s each. Titan 2026-11-30:
+        # when the user manually picked a model, the Worker sends it as
+        # first_provider/first_model/first_api_key — try it FIRST, then
+        # the DOC_BG_MODELS chain (deduplicated). via matches the
+        # Worker's siteModel format (plain id for xkiro/coarena,
+        # provider:model otherwise).
+        attempts = []
+        first_provider = body.get("first_provider") or ""
+        first_model = body.get("first_model") or ""
+        first_api_key = body.get("first_api_key") or ""
+        if first_provider and first_model:
+            attempts.append((first_provider, first_model, first_api_key))
         for provider, model in DOC_BG_MODELS:
-            if provider == "coarena":
-                if not coarena_keys:
+            if (provider, model) in [(p, m) for p, m, _ in attempts]:
+                continue
+            attempts.append((provider, model, None))
+        ci = 0
+        for provider, model, fixed_key in attempts:
+            if provider == "pollinations":
+                parts = []
+                for m in messages:
+                    role = (m.get("role") or "user").lower()
+                    content = str(m.get("content") or "").strip()
+                    if not content:
+                        continue
+                    if role == "system":
+                        parts.append(content)
+                    elif role == "assistant":
+                        parts.append("Assistant: " + content)
+                    else:
+                        parts.append("User: " + content)
+                flat = "\n".join(parts).strip()[:6000]
+                if not flat:
                     continue
-                api_key = coarena_keys[ci % len(coarena_keys)]
-                ci += 1
+                try:
+                    async with httpx.AsyncClient(timeout=60.0) as client:
+                        r = await client.get(
+                            POLLINATIONS_TEXT_URL + "/" + quote(flat) + "?model=" + quote(str(model)),
+                            headers={"User-Agent": "Mozilla/5.0"},
+                        )
+                    if r.status_code == 200 and r.text.strip():
+                        reply = r.text.strip()
+                        via = "pollinations:" + model
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+                continue
+            if provider == "coarena":
+                if fixed_key:
+                    api_key = fixed_key
+                elif coarena_keys:
+                    api_key = coarena_keys[ci % len(coarena_keys)]
+                    ci += 1
+                else:
+                    continue
+            elif provider == "xkiro":
+                api_key = fixed_key if fixed_key else xkiro_key
             else:
-                api_key = xkiro_key
+                api_key = fixed_key
             if not api_key:
                 continue
-            base = XKIRO_URL if provider == "xkiro" else COARENA_URL
+            if provider not in ("xkiro", "coarena", "groq", "openrouter"):
+                continue
+            base = {"xkiro": XKIRO_URL, "coarena": COARENA_URL, "groq": GROQ_URL, "openrouter": OPENROUTER_URL}[provider]
+            headers = {"Content-Type": "application/json", "Authorization": "Bearer " + api_key}
+            if provider == "openrouter":
+                headers["HTTP-Referer"] = "https://ai.imtitan.dpdns.org"
+                headers["X-Title"] = "Titan AI"
             try:
                 async with httpx.AsyncClient(timeout=60.0) as client:
                     r = await client.post(
                         base + "/chat/completions",
-                        headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key},
+                        headers=headers,
                         json={"model": model, "messages": messages, "max_tokens": 8192, "temperature": 0.7},
                     )
                 if r.status_code == 200:
@@ -473,10 +528,18 @@ async def _run_doc_job(body: dict):
                     text = data["choices"][0]["message"]["content"]
                     if text and str(text).strip():
                         reply = str(text)
-                        via = model
+                        via = model if provider in ("xkiro", "coarena") else provider + ":" + model
                         break
             except Exception:  # noqa: BLE001
                 continue
+        # first_failed: the reply came from a different model than the
+        # manually picked first one (auto mode has no first model, so
+        # it is never set there).
+        first_failed = False
+        if reply and first_provider and first_model:
+            first_site = first_model if first_provider in ("xkiro", "coarena") else first_provider + ":" + first_model
+            if via != first_site:
+                first_failed = True
         if not reply:
             error = "ساخت سند ناموفق بود."
     except Exception as e:  # noqa: BLE001
@@ -498,6 +561,8 @@ async def _run_doc_job(body: dict):
         await asyncio.sleep(2)
         payload["reply"] = reply
         payload["via"] = via
+        if first_failed:
+            payload["first_failed"] = True
     else:
         payload["error"] = error or "ساخت سند ناموفق بود."
     try:
