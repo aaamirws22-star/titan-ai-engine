@@ -42,6 +42,7 @@ XKIRO_URL = "https://api.xkiro.com/v1"
 COARENA_URL = "https://coarena.ai/api/v1"
 GROQ_URL = "https://api.groq.com/openai/v1"
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
+FREEMODEL_URL = "https://freemodel.in/v1"
 POLLINATIONS_TEXT_URL = "https://text.pollinations.ai"
 
 app = FastAPI(title="titan-ai-engine")
@@ -106,7 +107,7 @@ async def chat(body: dict, x_relay_key: str | None = Header(default=None)):
     messages = body.get("messages")
     api_key = body.get("api_key")
     max_tokens = int(body.get("max_tokens") or 4000)
-    if provider not in ("xkiro", "coarena", "pollinations", "groq", "openrouter") or not model or not messages:
+    if provider not in ("xkiro", "coarena", "pollinations", "groq", "openrouter", "freemodel") or not model or not messages:
         return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
     if provider != "pollinations" and not api_key:
         return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
@@ -155,6 +156,7 @@ async def chat(body: dict, x_relay_key: str | None = Header(default=None)):
         "coarena": COARENA_URL,
         "groq": GROQ_URL,
         "openrouter": OPENROUTER_URL,
+        "freemodel": FREEMODEL_URL,
     }
     base = bases[provider]
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + api_key}
@@ -370,9 +372,12 @@ async def convert(body: dict, x_relay_key: str | None = Header(default=None)):
 # an optional binary attachment (extracted here first), the provider
 # keys, and callback_url + relay_key for the POST-back.
 DOC_BG_MODELS = [
+    ("freemodel", "gpt-6.2-astra"),
     ("coarena", "gemini-3-8-flash"),
-    ("xkiro", "qwen/qwen3.8-max:free"),
+    ("freemodel", "claude-haiku-5.5"),
+    ("freemodel", "grok-4.7"),
     ("coarena", "gpt-6-luna"),
+    ("xkiro", "qwen/qwen3.8-max:free"),
     ("coarena", "deepseek-v4-1-flash-1017"),
     ("xkiro", "cohere/command-a-plus"),
 ]
@@ -414,6 +419,7 @@ async def _run_doc_job(body: dict):
     history = body.get("history") or []
     xkiro_key = body.get("xkiro_key") or ""
     coarena_keys = body.get("coarena_keys") or []
+    freemodel_keys = body.get("freemodel_keys") or []
     reply = None
     via = None
     error = None
@@ -503,15 +509,23 @@ async def _run_doc_job(body: dict):
                     ci += 1
                 else:
                     continue
+            elif provider == "freemodel":
+                if fixed_key:
+                    api_key = fixed_key
+                elif freemodel_keys:
+                    api_key = freemodel_keys[ci % len(freemodel_keys)]
+                    ci += 1
+                else:
+                    continue
             elif provider == "xkiro":
                 api_key = fixed_key if fixed_key else xkiro_key
             else:
                 api_key = fixed_key
             if not api_key:
                 continue
-            if provider not in ("xkiro", "coarena", "groq", "openrouter"):
+            if provider not in ("xkiro", "coarena", "groq", "openrouter", "freemodel"):
                 continue
-            base = {"xkiro": XKIRO_URL, "coarena": COARENA_URL, "groq": GROQ_URL, "openrouter": OPENROUTER_URL}[provider]
+            base = {"xkiro": XKIRO_URL, "coarena": COARENA_URL, "groq": GROQ_URL, "openrouter": OPENROUTER_URL, "freemodel": FREEMODEL_URL}[provider]
             headers = {"Content-Type": "application/json", "Authorization": "Bearer " + api_key}
             if provider == "openrouter":
                 headers["HTTP-Referer"] = "https://ai.imtitan.dpdns.org"
@@ -606,7 +620,7 @@ async def _run_chat_job(body: dict):
     error = None
     started = time.time()
     try:
-        if provider not in ("xkiro", "coarena", "pollinations", "groq", "openrouter") or not model or not messages:
+        if provider not in ("xkiro", "coarena", "pollinations", "groq", "openrouter", "freemodel") or not model or not messages:
             raise ValueError("bad chat job")
         keys = coarena_keys[:2] if provider == "coarena" else [api_key]
         if provider != "pollinations" and not any(keys):
@@ -645,7 +659,7 @@ async def _run_chat_job(body: dict):
                 except Exception as e:  # noqa: BLE001
                     error = str(e)[:300]
             else:
-                base = {"xkiro": XKIRO_URL, "coarena": COARENA_URL, "groq": GROQ_URL, "openrouter": OPENROUTER_URL}[provider]
+                base = {"xkiro": XKIRO_URL, "coarena": COARENA_URL, "groq": GROQ_URL, "openrouter": OPENROUTER_URL, "freemodel": FREEMODEL_URL}[provider]
                 headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key}
                 if provider == "openrouter":
                     headers["HTTP-Referer"] = "https://ai.imtitan.dpdns.org"
