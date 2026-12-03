@@ -11,6 +11,11 @@ Functions cannot (10s timeout, Node.js only, no system binaries):
                  polled here instead of a Netlify Background Function).
   - /voice/transcribe : speech-to-text with faster-whisper (tiny,
                  CPU int8) + ffmpeg for audio conversion.
+  - /pdf       : server-side PDF export (WeasyPrint, Titan 2026-12-03):
+                 Markdown -> styled A4 PDF with Vazirmatn, cover page,
+                 headers/footers and page numbers — replaces the
+                 browser window.print() path, which was unreliable
+                 (blank PDFs on phones).
   - /run      : sandboxed Python execution for the site's Live Canvas
                  (Titan 2026-11-29): runs user code in a subprocess
                  with a time limit, memory cap and clean environment,
@@ -32,6 +37,8 @@ import time
 import asyncio
 import base64
 from urllib.parse import quote
+
+import html as html_lib
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, File, Header, HTTPException, UploadFile
@@ -355,6 +362,267 @@ async def convert(body: dict, x_relay_key: str | None = Header(default=None)):
             "ok": True,
             "filename": "ai-document.xlsx",
             "mime": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "data": base64.b64encode(data).decode(),
+        }
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=500)
+
+
+
+# ---------------------------------------------------------------- pdf (WeasyPrint)
+# Server-side PDF export (Titan 2026-12-03, Gemini's design, implemented
+# with the fixes noted in ~/workspace/your_files/gemini-pdf-weasyprint.md):
+# the Worker's /api/pdf calls here with the doc Markdown; we return the PDF
+# as base64 JSON (same convention as /convert). The browser print path stays
+# as the page-side fallback if this endpoint fails.
+PDF_CSS = """
+@charset "UTF-8";
+@page {
+  size: A4 portrait;
+  margin: 22mm 16mm 22mm 16mm;
+  @top-right {
+    content: string(doc-title);
+    font-family: "Vazirmatn", sans-serif;
+    font-size: 8.5pt;
+    color: #64748b;
+    border-bottom: 0.5pt solid #e2e8f0;
+    padding-bottom: 4pt;
+    margin-bottom: 8pt;
+    width: 100%;
+    text-align: right;
+  }
+  @top-left {
+    content: "";
+    border-bottom: 0.5pt solid #e2e8f0;
+    padding-bottom: 4pt;
+    margin-bottom: 8pt;
+  }
+  @bottom-right {
+    content: "تولیدشده با هوش مصنوعی";
+    font-family: "Vazirmatn", sans-serif;
+    font-size: 8.5pt;
+    color: #94a3b8;
+    border-top: 0.5pt solid #e2e8f0;
+    padding-top: 4pt;
+  }
+  @bottom-left {
+    content: "صفحه " counter(page) " از " counter(pages);
+    font-family: "Vazirmatn", sans-serif;
+    font-size: 8.5pt;
+    font-weight: 600;
+    color: #475569;
+    border-top: 0.5pt solid #e2e8f0;
+    padding-top: 4pt;
+  }
+}
+@page cover {
+  size: A4 portrait;
+  margin: 0;
+  @top-left { content: none; }
+  @top-right { content: none; }
+  @bottom-left { content: none; }
+  @bottom-right { content: none; }
+}
+@page :first {
+  @top-left { content: none; }
+  @top-right { content: none; }
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  font-family: "Vazirmatn", sans-serif;
+  font-size: 10.5pt;
+  line-height: 1.85;
+  color: #1e293b;
+  background: #ffffff;
+  direction: rtl;
+  text-align: right;
+}
+.doc-title-source { string-set: doc-title attr(data-title); }
+.cover-page {
+  page: cover;
+  page-break-after: always;
+  width: 210mm;
+  height: 297mm;
+  padding: 28mm 22mm;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  background: linear-gradient(160deg, #0f172a 0%, #1e293b 55%, #0f766e 100%);
+  color: #f8fafc;
+}
+.cover-badge {
+  display: inline-block;
+  padding: 5pt 12pt;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  font-size: 9pt;
+  color: #e2e8f0;
+  width: fit-content;
+}
+.cover-main { margin: auto 0; padding: 18pt 0; }
+.cover-title {
+  font-size: 24pt;
+  font-weight: 800;
+  line-height: 1.45;
+  margin: 0 0 12pt 0;
+  color: #ffffff;
+}
+.cover-subtitle {
+  font-size: 12pt;
+  line-height: 1.8;
+  color: #cbd5e1;
+  margin: 0;
+  max-width: 92%;
+}
+.cover-meta {
+  border-top: 1px solid rgba(255, 255, 255, 0.2);
+  padding-top: 14pt;
+  display: flex;
+  justify-content: space-between;
+  font-size: 9.5pt;
+  color: #cbd5e1;
+}
+.content { width: 100%; }
+h1, h2, h3, h4 {
+  color: #0f172a;
+  font-weight: 700;
+  line-height: 1.45;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+h1 {
+  font-size: 17pt;
+  margin: 18pt 0 10pt 0;
+  padding-bottom: 5pt;
+  border-bottom: 1.5pt solid #0d9488;
+}
+h2 { font-size: 13.5pt; margin: 16pt 0 8pt 0; color: #0f766e; }
+h3 { font-size: 11.5pt; margin: 12pt 0 6pt 0; }
+p { margin: 0 0 9pt 0; orphans: 3; widows: 3; }
+ul, ol { margin: 6pt 0 12pt 0; padding-right: 18pt; padding-left: 0; }
+li { margin-bottom: 5pt; }
+li > ul, li > ol { margin-top: 4pt; margin-bottom: 4pt; }
+blockquote {
+  margin: 12pt 0;
+  padding: 9pt 14pt;
+  background: #f0fdfa;
+  border-right: 3.5pt solid #0d9488;
+  border-radius: 4pt;
+  color: #134e4a;
+  break-inside: avoid;
+}
+blockquote p:last-child { margin-bottom: 0; }
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 12pt 0 14pt 0;
+  font-size: 9.2pt;
+  line-height: 1.6;
+  break-inside: auto;
+}
+thead { display: table-header-group; }
+tr { break-inside: avoid; page-break-inside: avoid; }
+th {
+  background: #0f172a;
+  color: #ffffff;
+  font-weight: 700;
+  padding: 7pt 8pt;
+  border: 0.6pt solid #0f172a;
+  text-align: right;
+}
+td { padding: 6.5pt 8pt; border: 0.6pt solid #cbd5e1; vertical-align: top; }
+tbody tr:nth-child(even) td { background: #f8fafc; }
+.ltr, [dir="ltr"] { direction: ltr; unicode-bidi: isolate; text-align: left; }
+code {
+  direction: ltr;
+  unicode-bidi: isolate;
+  font-family: "DejaVu Sans Mono", monospace;
+  font-size: 8.8pt;
+  background: #f1f5f9;
+  color: #be123c;
+  padding: 1.5pt 4pt;
+  border-radius: 3pt;
+}
+pre {
+  direction: ltr;
+  unicode-bidi: isolate;
+  text-align: left;
+  background: #0f172a;
+  color: #e2e8f0;
+  padding: 10pt 12pt;
+  border-radius: 6pt;
+  margin: 10pt 0 14pt 0;
+  font-size: 8.5pt;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  break-inside: avoid;
+}
+pre code { background: transparent; color: inherit; padding: 0; border-radius: 0; font-size: inherit; }
+body.lang-en { direction: ltr; text-align: left; }
+body.lang-en h1, body.lang-en h2, body.lang-en h3, body.lang-en th, body.lang-en td { text-align: left; }
+body.lang-en blockquote { border-right: none; border-left: 3.5pt solid #0d9488; }
+"""
+
+
+def _pdf_html(title: str, subtitle: str, author: str, date_label: str, body_html: str, lang: str) -> str:
+    t = html_lib.escape(title or "AI Document")
+    st = html_lib.escape(subtitle or "")
+    au = html_lib.escape(author or "دستیار هوشمند")
+    dt = html_lib.escape(date_label or "")
+    is_en = (lang or "fa").lower().startswith("en")
+    lang_class = "lang-en" if is_en else ""
+    lang_attr = "en" if is_en else "fa"
+    dir_attr = "ltr" if is_en else "rtl"
+    cover = (
+        '<section class="cover-page">'
+        '<div class="cover-badge">گزارش و مقاله تخصصی</div>'
+        '<div class="cover-main">'
+        '<h1 class="cover-title">' + t + "</h1>"
+        + ('<p class="cover-subtitle">' + st + "</p>" if st else "")
+        + "</div>"
+        '<div class="cover-meta"><span>' + au + "</span><span>" + dt + "</span></div>"
+        "</section>"
+    )
+    return (
+        "<!DOCTYPE html>"
+        '<html lang="' + lang_attr + '" dir="' + dir_attr + '">'
+        '<head><meta charset="utf-8"><style>' + PDF_CSS + '</style></head>'
+        '<body class="' + lang_class + '">'
+        + cover
+        + '<main class="content doc-title-source" data-title="' + t + '">'
+        + body_html
+        + "</main></body></html>"
+    )
+
+
+@app.post("/pdf")
+async def pdf(body: dict, x_relay_key: str | None = Header(default=None)):
+    _check_key(x_relay_key)
+    text = str(body.get("markdown_text") or body.get("text") or "")
+    if not text.strip():
+        return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+    title = (str(body.get("title") or "").strip() or "AI Document")
+    subtitle = str(body.get("subtitle") or "")
+    author = str(body.get("author") or "")
+    date_label = str(body.get("date_label") or "")
+    lang = str(body.get("lang") or "fa")
+    try:
+        import markdown as md_lib
+        from weasyprint import HTML as WeasyHTML
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": "pdf engine unavailable: " + str(e)[:200]}, status_code=500)
+    try:
+        body_html = md_lib.markdown(text, extensions=["fenced_code", "tables", "nl2br"])
+        full_html = _pdf_html(title, subtitle, author, date_label, body_html, lang)
+        data = WeasyHTML(string=full_html).write_pdf()
+        return {
+            "ok": True,
+            "filename": "article.pdf",
+            "mime": "application/pdf",
             "data": base64.b64encode(data).decode(),
         }
     except Exception as e:  # noqa: BLE001
