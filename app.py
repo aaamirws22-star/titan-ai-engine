@@ -420,6 +420,13 @@ async def _run_doc_job(body: dict):
     xkiro_key = body.get("xkiro_key") or ""
     coarena_keys = body.get("coarena_keys") or []
     freemodel_keys = body.get("freemodel_keys") or []
+    # Stale-status fix + quality tiers (Titan 2026-12-03): the Worker
+    # mints a job_id per request and passes the tier's model chain,
+    # max tokens and per-model timeout; all are echoed in the callback.
+    job_id = body.get("job_id") or ""
+    doc_models = body.get("doc_models") or None
+    doc_max_tokens = int(body.get("doc_max_tokens") or 8192)
+    doc_timeout = float(body.get("doc_timeout") or 60)
     reply = None
     via = None
     error = None
@@ -466,7 +473,7 @@ async def _run_doc_job(body: dict):
         first_api_key = body.get("first_api_key") or ""
         if first_provider and first_model:
             attempts.append((first_provider, first_model, first_api_key))
-        for provider, model in DOC_BG_MODELS:
+        for provider, model in (doc_models or DOC_BG_MODELS):
             if (provider, model) in [(p, m) for p, m, _ in attempts]:
                 continue
             attempts.append((provider, model, None))
@@ -489,7 +496,7 @@ async def _run_doc_job(body: dict):
                 if not flat:
                     continue
                 try:
-                    async with httpx.AsyncClient(timeout=60.0) as client:
+                    async with httpx.AsyncClient(timeout=doc_timeout) as client:
                         r = await client.get(
                             POLLINATIONS_TEXT_URL + "/" + quote(flat) + "?model=" + quote(str(model)),
                             headers={"User-Agent": "Mozilla/5.0"},
@@ -531,11 +538,11 @@ async def _run_doc_job(body: dict):
                 headers["HTTP-Referer"] = "https://ai.imtitan.dpdns.org"
                 headers["X-Title"] = "Titan AI"
             try:
-                async with httpx.AsyncClient(timeout=60.0) as client:
+                async with httpx.AsyncClient(timeout=doc_timeout) as client:
                     r = await client.post(
                         base + "/chat/completions",
                         headers=headers,
-                        json={"model": model, "messages": messages, "max_tokens": 8192, "temperature": 0.7},
+                        json={"model": model, "messages": messages, "max_tokens": doc_max_tokens, "temperature": 0.7},
                     )
                 if r.status_code == 200:
                     data = r.json()
@@ -558,7 +565,7 @@ async def _run_doc_job(body: dict):
             error = "ساخت سند ناموفق بود."
     except Exception as e:  # noqa: BLE001
         error = str(e)[:300]
-    payload = {"sessionId": session_id}
+    payload = {"sessionId": session_id, "job_id": job_id}
     if reply:
         # Stage 2: formatting — the text is ready. Tell the Worker so
         # the page shows "متن PDF آماده شد، دارم روی فونت و تدوین کار
@@ -568,7 +575,7 @@ async def _run_doc_job(body: dict):
                 await client.post(
                     callback_url,
                     headers={"Content-Type": "application/json", "x-relay-key": relay_key},
-                    json={"sessionId": session_id, "status": "formatting"},
+                    json={"sessionId": session_id, "job_id": job_id, "status": "formatting"},
                 )
         except Exception:  # noqa: BLE001
             pass
@@ -613,6 +620,10 @@ async def _run_chat_job(body: dict):
     model = body.get("model")
     messages = body.get("messages") or []
     max_tokens = int(body.get("max_tokens") or 4000)
+    # Stale-status fix + quality tiers (Titan 2026-12-03): echo the
+    # Worker's job_id in the callback; pro tier gets a longer timeout.
+    job_id = body.get("job_id") or ""
+    timeout_s = float(body.get("timeout_s") or 150)
     api_key = body.get("api_key") or ""
     coarena_keys = body.get("coarena_keys") or []
     reply = None
@@ -646,7 +657,7 @@ async def _run_chat_job(body: dict):
                 if not prompt:
                     raise ValueError("empty prompt")
                 try:
-                    async with httpx.AsyncClient(timeout=150.0) as client:
+                    async with httpx.AsyncClient(timeout=timeout_s) as client:
                         r = await client.get(
                             POLLINATIONS_TEXT_URL + "/" + quote(prompt) + "?model=" + quote(str(model)),
                             headers={"User-Agent": "Mozilla/5.0"},
@@ -665,7 +676,7 @@ async def _run_chat_job(body: dict):
                     headers["HTTP-Referer"] = "https://ai.imtitan.dpdns.org"
                     headers["X-Title"] = "Titan AI"
                 try:
-                    async with httpx.AsyncClient(timeout=150.0) as client:
+                    async with httpx.AsyncClient(timeout=timeout_s) as client:
                         r = await client.post(
                             base + "/chat/completions",
                             headers=headers,
@@ -690,7 +701,7 @@ async def _run_chat_job(body: dict):
     except Exception as e:  # noqa: BLE001
         error = str(e)[:300]
     ms = int((time.time() - started) * 1000)
-    payload = {"sessionId": session_id, "ms": ms, "provider": provider}
+    payload = {"sessionId": session_id, "ms": ms, "provider": provider, "job_id": job_id}
     if reply:
         payload["reply"] = reply
         payload["via"] = via
