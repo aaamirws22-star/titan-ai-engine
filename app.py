@@ -599,6 +599,14 @@ def _pdf_html(title: str, subtitle: str, author: str, date_label: str, body_html
     )
 
 
+def _render_pdf_bytes(text: str, title: str, subtitle: str, author: str, date_label: str, lang: str) -> bytes:
+    import markdown as md_lib
+    from weasyprint import HTML as WeasyHTML
+    body_html = md_lib.markdown(text, extensions=["fenced_code", "tables", "nl2br"])
+    full_html = _pdf_html(title, subtitle, author, date_label, body_html, lang)
+    return WeasyHTML(string=full_html).write_pdf()
+
+
 @app.post("/pdf")
 async def pdf(body: dict, x_relay_key: str | None = Header(default=None)):
     _check_key(x_relay_key)
@@ -611,20 +619,76 @@ async def pdf(body: dict, x_relay_key: str | None = Header(default=None)):
     date_label = str(body.get("date_label") or "")
     lang = str(body.get("lang") or "fa")
     try:
-        import markdown as md_lib
-        from weasyprint import HTML as WeasyHTML
-    except Exception as e:  # noqa: BLE001
-        return JSONResponse({"ok": False, "error": "pdf engine unavailable: " + str(e)[:200]}, status_code=500)
-    try:
-        body_html = md_lib.markdown(text, extensions=["fenced_code", "tables", "nl2br"])
-        full_html = _pdf_html(title, subtitle, author, date_label, body_html, lang)
-        data = WeasyHTML(string=full_html).write_pdf()
+        data = _render_pdf_bytes(text, title, subtitle, author, date_label, lang)
         return {
             "ok": True,
             "filename": "article.pdf",
             "mime": "application/pdf",
             "data": base64.b64encode(data).decode(),
         }
+    except ImportError as e:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": "pdf engine unavailable: " + str(e)[:200]}, status_code=500)
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=500)
+
+
+# PDF page images for the preview (Titan 2026-12-04): Samsung Browser has
+# no PDF viewer, so an <embed> shows a puzzle placeholder and nothing
+# else. The chat preview and the full view therefore show the real PDF as
+# page images (PNG via pdftoppm, already in the image for pdftotext) -
+# the same PDF the download produces, readable in every browser. The
+# Worker sends the card's own Markdown, so the preview is always that
+# card's doc. Rendered pages are cached in memory by content hash, so a
+# card preview + its full view (or a resumed chat) do not re-render.
+_PDF_PAGES_CACHE: dict = {}
+
+
+@app.post("/pdf-pages")
+async def pdf_pages(body: dict, x_relay_key: str | None = Header(default=None)):
+    _check_key(x_relay_key)
+    text = str(body.get("markdown_text") or body.get("text") or "")
+    if not text.strip():
+        return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+    title = (str(body.get("title") or "").strip() or "AI Document")
+    subtitle = str(body.get("subtitle") or "")
+    author = str(body.get("author") or "")
+    date_label = str(body.get("date_label") or "")
+    lang = str(body.get("lang") or "fa")
+    import hashlib
+    cache_key = hashlib.sha256(
+        (text + "\n" + title + "\n" + subtitle + "\n" + lang).encode("utf-8")
+    ).hexdigest()
+    cached = _PDF_PAGES_CACHE.get(cache_key)
+    if cached is not None:
+        return {"ok": True, "pages": cached, "page_count": len(cached), "filename": "article.pdf"}
+    try:
+        data = _render_pdf_bytes(text, title, subtitle, author, date_label, lang)
+    except ImportError as e:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": "pdf engine unavailable: " + str(e)[:200]}, status_code=500)
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=500)
+    try:
+        import glob
+        with tempfile.TemporaryDirectory() as td:
+            pdf_path = os.path.join(td, "doc.pdf")
+            with open(pdf_path, "wb") as f:
+                f.write(data)
+            prefix = os.path.join(td, "page")
+            r = subprocess.run(["pdftoppm", "-png", "-r", "130", pdf_path, prefix],
+                               capture_output=True, timeout=120)
+            if r.returncode != 0:
+                return JSONResponse({"ok": False, "error": "pdftoppm failed: " + (r.stderr or b"").decode("utf-8", "replace")[:200]}, status_code=500)
+            files = sorted(glob.glob(prefix + "-*.png"))[:40]
+            if not files:
+                return JSONResponse({"ok": False, "error": "no pages rendered"}, status_code=500)
+            pages = []
+            for fp in files:
+                with open(fp, "rb") as f:
+                    pages.append(base64.b64encode(f.read()).decode())
+        if len(_PDF_PAGES_CACHE) >= 20:
+            _PDF_PAGES_CACHE.clear()
+        _PDF_PAGES_CACHE[cache_key] = pages
+        return {"ok": True, "pages": pages, "page_count": len(pages), "filename": "article.pdf"}
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=500)
 
