@@ -31,6 +31,7 @@ deploy); the Cloudflare Worker stores the same value in KV as
 are passed per request in the JSON body, never stored here.
 """
 import io
+import json
 import os
 import re
 import subprocess
@@ -581,6 +582,74 @@ ACCENTS = {
 }
 
 
+
+# ---------------------------------------------------------------- custom PDF styles
+# Live style editor (Titan 2026-12-04): the user changes the PDF's look
+# in the chat (colour board + style prompt) and sees the preview update
+# instantly; on confirm the Worker sends the chosen style here and the
+# PDF is built with it. style keys: heading, text, background,
+# tableHeader, accent — all #rrggbb. The accent drives the four accent
+# tokens (main/dark/soft/text) by mixing; the other keys are CSS
+# overrides appended after PDF_CSS. The page-side preview duplicates
+# this math in JS (same mix + luminance) so preview == PDF.
+_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _clean_style(style):
+    if not isinstance(style, dict):
+        return {}
+    out = {}
+    for k in ("heading", "text", "background", "tableHeader", "accent"):
+        v = style.get(k)
+        if isinstance(v, str) and _HEX_RE.match(v.strip()):
+            out[k] = v.strip().lower()
+    return out
+
+
+def _mix_hex(h1, h2, t):
+    a = [int(h1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(h2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join("%02x" % round(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def _luminance(hexcolor):
+    r = int(hexcolor[1:3], 16)
+    g = int(hexcolor[3:5], 16)
+    b = int(hexcolor[5:7], 16)
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
+def _style_css(accent, style):
+    style = _clean_style(style)
+    a = ACCENTS.get((accent or "teal").lower(), ACCENTS["teal"])
+    if "accent" in style:
+        ac = style["accent"]
+        a = {
+            "main": ac,
+            "dark": _mix_hex(ac, "#000000", 0.35),
+            "soft": _mix_hex(ac, "#ffffff", 0.93),
+            "text": _mix_hex(ac, "#000000", 0.55),
+        }
+    css = PDF_CSS
+    css = css.replace("#0d9488", a["main"]).replace("#0f766e", a["dark"])
+    css = css.replace("#f0fdfa", a["soft"]).replace("#134e4a", a["text"])
+    if not style:
+        return css
+    extra = []
+    if "background" in style:
+        extra.append("html,body{background:%s;}" % style["background"])
+    if "text" in style:
+        extra.append("html,body{color:%s;}" % style["text"])
+    if "heading" in style:
+        extra.append("h1,h2,h3,h4{color:%s;}h1{border-bottom-color:%s;}" % (style["heading"], style["heading"]))
+    if "tableHeader" in style:
+        extra.append("th{background:%s;border-color:%s;}" % (style["tableHeader"], style["tableHeader"]))
+    bg = style.get("background", "#ffffff")
+    zebra = _mix_hex(bg, "#ffffff", 0.07) if _luminance(bg) < 128 else a["soft"]
+    extra.append("tbody tr:nth-child(even) td{background:%s;}" % zebra)
+    return css + "\n" + "\n".join(extra)
+
+
 def _accent_css(accent: str) -> str:
     a = ACCENTS.get((accent or "teal").lower(), ACCENTS["teal"])
     css = PDF_CSS
@@ -589,7 +658,7 @@ def _accent_css(accent: str) -> str:
     return css
 
 
-def _pdf_html(title: str, subtitle: str, author: str, date_label: str, body_html: str, lang: str, accent: str = "teal") -> str:
+def _pdf_html(title: str, subtitle: str, author: str, date_label: str, body_html: str, lang: str, accent: str = "teal", style=None) -> str:
     t = html_lib.escape(title or "AI Document")
     st = html_lib.escape(subtitle or "")
     au = html_lib.escape(author or "دستیار هوشمند")
@@ -611,7 +680,7 @@ def _pdf_html(title: str, subtitle: str, author: str, date_label: str, body_html
     return (
         "<!DOCTYPE html>"
         '<html lang="' + lang_attr + '" dir="' + dir_attr + '">'
-        '<head><meta charset="utf-8"><style>' + _accent_css(accent) + '</style></head>'
+        '<head><meta charset="utf-8"><style>' + _style_css(accent, style) + '</style></head>'
         '<body class="' + lang_class + '">'
         + cover
         + '<main class="content doc-title-source" data-title="' + t + '">'
@@ -620,7 +689,7 @@ def _pdf_html(title: str, subtitle: str, author: str, date_label: str, body_html
     )
 
 
-def _render_pdf_bytes(text: str, title: str, subtitle: str, author: str, date_label: str, lang: str, accent: str = "teal") -> bytes:
+def _render_pdf_bytes(text: str, title: str, subtitle: str, author: str, date_label: str, lang: str, accent: str = "teal", style=None) -> bytes:
     import markdown as md_lib
     from weasyprint import HTML as WeasyHTML
     # Models often put a bold meta line right after the title
@@ -629,7 +698,7 @@ def _render_pdf_bytes(text: str, title: str, subtitle: str, author: str, date_la
     title = _clean_md(title or "")
     subtitle = _clean_md(subtitle or "")
     body_html = md_lib.markdown(text, extensions=["fenced_code", "tables", "nl2br"])
-    full_html = _pdf_html(title, subtitle, author, date_label, body_html, lang, accent)
+    full_html = _pdf_html(title, subtitle, author, date_label, body_html, lang, accent, style)
     return WeasyHTML(string=full_html).write_pdf()
 
 
@@ -645,8 +714,9 @@ async def pdf(body: dict, x_relay_key: str | None = Header(default=None)):
     date_label = str(body.get("date_label") or "")
     lang = str(body.get("lang") or "fa")
     accent = str(body.get("accent") or "teal")
+    style = body.get("style") if isinstance(body.get("style"), dict) else None
     try:
-        data = _render_pdf_bytes(text, title, subtitle, author, date_label, lang, accent)
+        data = _render_pdf_bytes(text, title, subtitle, author, date_label, lang, accent, style)
         return {
             "ok": True,
             "filename": "article.pdf",
@@ -682,15 +752,16 @@ async def pdf_pages(body: dict, x_relay_key: str | None = Header(default=None)):
     date_label = str(body.get("date_label") or "")
     lang = str(body.get("lang") or "fa")
     accent = str(body.get("accent") or "teal")
+    style = body.get("style") if isinstance(body.get("style"), dict) else None
     import hashlib
     cache_key = hashlib.sha256(
-        (text + "\n" + title + "\n" + subtitle + "\n" + lang + "\n" + accent).encode("utf-8")
+        (text + "\n" + title + "\n" + subtitle + "\n" + lang + "\n" + accent + "\n" + json.dumps(style or {}, sort_keys=True)).encode("utf-8")
     ).hexdigest()
     cached = _PDF_PAGES_CACHE.get(cache_key)
     if cached is not None:
         return {"ok": True, "pages": cached, "page_count": len(cached), "filename": "article.pdf"}
     try:
-        data = _render_pdf_bytes(text, title, subtitle, author, date_label, lang, accent)
+        data = _render_pdf_bytes(text, title, subtitle, author, date_label, lang, accent, style)
     except ImportError as e:  # noqa: BLE001
         return JSONResponse({"ok": False, "error": "pdf engine unavailable: " + str(e)[:200]}, status_code=500)
     except Exception as e:  # noqa: BLE001
