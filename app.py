@@ -623,6 +623,11 @@ def _pdf_html(title: str, subtitle: str, author: str, date_label: str, body_html
 def _render_pdf_bytes(text: str, title: str, subtitle: str, author: str, date_label: str, lang: str, accent: str = "teal") -> bytes:
     import markdown as md_lib
     from weasyprint import HTML as WeasyHTML
+    # Models often put a bold meta line right after the title
+    # ("**نویسنده:** ...") which becomes the subtitle — strip the
+    # Markdown markers so the cover never shows literal ** (2026-12-04).
+    title = _clean_md(title or "")
+    subtitle = _clean_md(subtitle or "")
     body_html = md_lib.markdown(text, extensions=["fenced_code", "tables", "nl2br"])
     full_html = _pdf_html(title, subtitle, author, date_label, body_html, lang, accent)
     return WeasyHTML(string=full_html).write_pdf()
@@ -914,6 +919,11 @@ def _md_to_docx(text, title, subtitle, author, date_label, lang, accent="teal"):
     from docx import Document
     from docx.shared import Pt, Cm
     from docx.enum.text import WD_ALIGN_PARAGRAPH
+    # Same subtitle/title cleaning as the PDF path (2026-12-04): a bold
+    # meta line ("**نویسنده:** ...") after the title must not leak
+    # literal ** into the cover.
+    title = _clean_md(title or "")
+    subtitle = _clean_md(subtitle or "")
     acc = ACCENTS.get((accent or "teal").lower(), ACCENTS["teal"])
     rtl = not (lang or "fa").lower().startswith("en")
     doc = Document()
