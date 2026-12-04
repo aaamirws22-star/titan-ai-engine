@@ -16,6 +16,9 @@ Functions cannot (10s timeout, Node.js only, no system binaries):
                  headers/footers and page numbers — replaces the
                  browser window.print() path, which was unreliable
                  (blank PDFs on phones).
+  - /word      : server-side Word export (python-docx, Titan 2026-12-04):
+                 real .docx from the same Markdown as the PDF — cover,
+                 styled RTL headings, real tables, page numbers.
   - /run      : sandboxed Python execution for the site's Live Canvas
                  (Titan 2026-11-29): runs user code in a subprocess
                  with a time limit, memory cap and clean environment,
@@ -709,6 +712,411 @@ async def pdf_pages(body: dict, x_relay_key: str | None = Header(default=None)):
             _PDF_PAGES_CACHE.clear()
         _PDF_PAGES_CACHE[cache_key] = pages
         return {"ok": True, "pages": pages, "page_count": len(pages), "filename": "article.pdf"}
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=500)
+
+
+
+# ---------------------------------------------------------------- word (python-docx)
+# Server-side Word export (Titan 2026-12-04): the old page-side Word
+# download was an HTML file renamed to .doc — Word opened it, but it
+# was not a real .docx and had no proper styles or tables. This builds
+# a real high-quality .docx from the same Markdown as the PDF: cover,
+# styled RTL headings in the accent colour, real Word tables with a
+# shaded header row, lists, code blocks, and page numbers in the
+# footer. PDF stays the default; Word is only offered when the user
+# explicitly asks for it (the page gates the Word button on an explicit
+# Word request). Same contract as /pdf: {markdown_text, title,
+# subtitle, author, date_label, lang, accent} -> base64 .docx.
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+
+
+def _docx_rgb(hexcolor):
+    from docx.shared import RGBColor
+    h = (hexcolor or "#000000").lstrip("#")
+    return RGBColor(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def _docx_set_font(run, name="Vazirmatn", size=None, bold=None, color=None, italic=None):
+    from docx.shared import Pt
+    run.font.name = name
+    rPr = run._r.get_or_add_rPr()
+    rFonts = rPr.find(qn("w:rFonts"))
+    if rFonts is None:
+        rFonts = OxmlElement("w:rFonts")
+        rPr.append(rFonts)
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        rFonts.set(qn(attr), name)
+    if size is not None:
+        run.font.size = Pt(size)
+    if bold is not None:
+        run.font.bold = bold
+    if italic is not None:
+        run.font.italic = italic
+    if color is not None:
+        run.font.color.rgb = _docx_rgb(color)
+
+
+def _docx_bidi(p, rtl=True, align=None):
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    pPr = p._p.get_or_add_pPr()
+    bidi = pPr.find(qn("w:bidi"))
+    if bidi is None:
+        bidi = OxmlElement("w:bidi")
+        pPr.append(bidi)
+    bidi.set(qn("w:val"), "1" if rtl else "0")
+    if align is not None:
+        p.alignment = align
+    elif rtl:
+        p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    else:
+        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+
+
+def _docx_shade_p(p, hexcolor):
+    pPr = p._p.get_or_add_pPr()
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), (hexcolor or "#FFFFFF").lstrip("#"))
+    pPr.append(shd)
+
+
+def _docx_border_bottom(p, hexcolor, size="18"):
+    pPr = p._p.get_or_add_pPr()
+    pBdr = OxmlElement("w:pBdr")
+    bottom = OxmlElement("w:bottom")
+    bottom.set(qn("w:val"), "single")
+    bottom.set(qn("w:sz"), size)
+    bottom.set(qn("w:space"), "4")
+    bottom.set(qn("w:color"), (hexcolor or "#000000").lstrip("#"))
+    pBdr.append(bottom)
+    pPr.append(pBdr)
+
+
+def _docx_cell_shade(cell, hexcolor):
+    tcPr = cell._tc.get_or_add_tcPr()
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), (hexcolor or "#FFFFFF").lstrip("#"))
+    tcPr.append(shd)
+
+
+def _docx_add_field(paragraph, instr, placeholder="1"):
+    run = paragraph.add_run()
+    fld = OxmlElement("w:fldChar")
+    fld.set(qn("w:fldCharType"), "begin")
+    run._r.append(fld)
+    run2 = paragraph.add_run()
+    it = OxmlElement("w:instrText")
+    it.set(qn("xml:space"), "preserve")
+    it.text = instr
+    run2._r.append(it)
+    run3 = paragraph.add_run()
+    fld2 = OxmlElement("w:fldChar")
+    fld2.set(qn("w:fldCharType"), "separate")
+    run3._r.append(fld2)
+    paragraph.add_run(placeholder)
+    run5 = paragraph.add_run()
+    fld3 = OxmlElement("w:fldChar")
+    fld3.set(qn("w:fldCharType"), "end")
+    run5._r.append(fld3)
+
+
+def _docx_add_hyperlink(paragraph, text, url):
+    part = paragraph.part
+    r_id = part.relate_to(url, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", is_external=True)
+    hl = OxmlElement("w:hyperlink")
+    hl.set(qn("r:id"), r_id)
+    run = OxmlElement("w:r")
+    rPr = OxmlElement("w:rPr")
+    rStyle = OxmlElement("w:rStyle")
+    rStyle.set(qn("w:val"), "Hyperlink")
+    rPr.append(rStyle)
+    run.append(rPr)
+    t = OxmlElement("w:t")
+    t.text = text
+    run.append(t)
+    hl.append(run)
+    paragraph._p.append(hl)
+
+
+_INLINE_RE = re.compile(r"(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\([^)]+\))")
+
+
+def _docx_add_inline(p, text, font="Vazirmatn", size=12, color=None, bold=False):
+    for part in _INLINE_RE.split(text or ""):
+        if not part:
+            continue
+        if part.startswith("**") and part.endswith("**") and len(part) > 4:
+            r = p.add_run(part[2:-2])
+            _docx_set_font(r, font, size, True, color)
+        elif part.startswith("*") and part.endswith("*") and len(part) > 2:
+            r = p.add_run(part[1:-1])
+            _docx_set_font(r, font, size, bold, color, italic=True)
+        elif part.startswith("`") and part.endswith("`") and len(part) > 2:
+            r = p.add_run(part[1:-1])
+            _docx_set_font(r, "Consolas", max(size - 1, 9), bold, color)
+        elif part.startswith("[") and "](" in part and part.endswith(")"):
+            label = part[1:part.index("]")]
+            url = part[part.index("(") + 1:-1]
+            _docx_add_hyperlink(p, label, url)
+        else:
+            r = p.add_run(part)
+            _docx_set_font(r, font, size, bold, color)
+
+
+def _docx_add_table(doc, rows, rtl, acc):
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.shared import Pt
+    if not rows:
+        return
+    header = rows[0]
+    body_rows = rows[1:]
+    table = doc.add_table(rows=1 + len(body_rows), cols=len(header))
+    table.style = "Table Grid"
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.autofit = True
+    tblPr = table._tbl.tblPr
+    bidi = OxmlElement("w:bidiVisual")
+    tblPr.append(bidi)
+    hdr = table.rows[0]
+    trPr = hdr._tr.get_or_add_trPr()
+    tblHeader = OxmlElement("w:tblHeader")
+    tblHeader.set(qn("w:val"), "true")
+    trPr.append(tblHeader)
+    for ci, cell_text in enumerate(header):
+        cell = hdr.cells[ci]
+        _docx_cell_shade(cell, acc["main"])
+        cell.text = ""
+        p = cell.paragraphs[0]
+        _docx_bidi(p, rtl)
+        r = p.add_run(_clean_md(cell_text))
+        _docx_set_font(r, "Vazirmatn", 10.5, True, "#FFFFFF")
+    for ri, row in enumerate(body_rows):
+        tr = table.rows[ri + 1]
+        for ci in range(len(header)):
+            cell = tr.cells[ci]
+            txt = _clean_md(row[ci]) if ci < len(row) else ""
+            if ri % 2 == 1:
+                _docx_cell_shade(cell, acc["soft"])
+            cell.text = ""
+            p = cell.paragraphs[0]
+            _docx_bidi(p, rtl)
+            r = p.add_run(txt)
+            _docx_set_font(r, "Vazirmatn", 10.5, False, "#1f1f1f")
+    doc.add_paragraph().paragraph_format.space_after = Pt(4)
+
+
+def _md_to_docx(text, title, subtitle, author, date_label, lang, accent="teal"):
+    from docx import Document
+    from docx.shared import Pt, Cm
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    acc = ACCENTS.get((accent or "teal").lower(), ACCENTS["teal"])
+    rtl = not (lang or "fa").lower().startswith("en")
+    doc = Document()
+    section = doc.sections[0]
+    section.page_width = Cm(21.0)
+    section.page_height = Cm(29.7)
+    section.top_margin = Cm(2.2)
+    section.bottom_margin = Cm(2.2)
+    section.left_margin = Cm(1.8)
+    section.right_margin = Cm(1.8)
+    section.header_distance = Cm(1.2)
+    section.footer_distance = Cm(1.2)
+    normal = doc.styles["Normal"]
+    normal.font.name = "Vazirmatn"
+    normal.font.size = Pt(12)
+    normal.paragraph_format.space_after = Pt(8)
+    normal.paragraph_format.line_spacing = 1.9
+    # header: doc title, small grey (mirrors the PDF top margin)
+    hp = section.header.paragraphs[0]
+    _docx_bidi(hp, rtl)
+    hr = hp.add_run(title or "")
+    _docx_set_font(hr, "Vazirmatn", 9, False, "#64748b")
+    _docx_border_bottom(hp, "#e2e8f0", "6")
+    # footer: page numbers only, no AI credit (matches the PDF)
+    fp = section.footer.paragraphs[0]
+    _docx_bidi(fp, rtl, align=WD_ALIGN_PARAGRAPH.LEFT)
+    fr = fp.add_run("صفحه " if rtl else "Page ")
+    _docx_set_font(fr, "Vazirmatn", 9, False, "#475569")
+    _docx_add_field(fp, "PAGE", "1")
+    fr2 = fp.add_run(" از " if rtl else " of ")
+    _docx_set_font(fr2, "Vazirmatn", 9, False, "#475569")
+    _docx_add_field(fp, "NUMPAGES", "1")
+    # cover
+    kp = doc.add_paragraph()
+    _docx_bidi(kp, rtl)
+    kr = kp.add_run("گزارش و مقاله تخصصی")
+    _docx_set_font(kr, "Vazirmatn", 12, True, acc["main"])
+    tp = doc.add_paragraph()
+    _docx_bidi(tp, rtl)
+    tr = tp.add_run(title or "AI Document")
+    _docx_set_font(tr, "Vazirmatn", 28, True, "#1f1f1f")
+    rp = doc.add_paragraph()
+    _docx_border_bottom(rp, acc["main"], "24")
+    if subtitle:
+        sp = doc.add_paragraph()
+        _docx_bidi(sp, rtl)
+        sr = sp.add_run(subtitle)
+        _docx_set_font(sr, "Vazirmatn", 13, False, "#475569")
+    mp = doc.add_paragraph()
+    _docx_bidi(mp, rtl)
+    meta = (author or "دستیار هوشمند") + (("  •  " + date_label) if date_label else "")
+    mr = mp.add_run(meta)
+    _docx_set_font(mr, "Vazirmatn", 11, False, "#64748b")
+    doc.add_page_break()
+    # body: line-based Markdown walk (same shapes as _md_to_xlsx/_pdf)
+    lines = _md_lines(text)
+    i = 0
+    in_code = False
+    code_buf = []
+    para_buf = []
+
+    def flush_para():
+        if para_buf:
+            joined = re.sub(r"<[^>]*>", "", " ".join(para_buf)).strip()
+            if joined:
+                p = doc.add_paragraph()
+                _docx_bidi(p, rtl)
+                _docx_add_inline(p, joined, size=12)
+            para_buf.clear()
+
+    def flush_code():
+        if not code_buf:
+            return
+        tbl = doc.add_table(rows=1, cols=1)
+        tbl.style = "Table Grid"
+        cell = tbl.rows[0].cells[0]
+        _docx_cell_shade(cell, "#f8f9fa")
+        cell.text = ""
+        first = True
+        for cl in code_buf:
+            p = cell.paragraphs[0] if first else cell.add_paragraph()
+            first = False
+            _docx_bidi(p, False, align=WD_ALIGN_PARAGRAPH.LEFT)
+            r = p.add_run(cl if cl else " ")
+            _docx_set_font(r, "Consolas", 10, False, "#1f1f1f")
+            p.paragraph_format.space_after = Pt(1)
+        doc.add_paragraph().paragraph_format.space_after = Pt(4)
+        code_buf.clear()
+
+    while i < len(lines):
+        ln = lines[i]
+        s = ln.strip()
+        if s.startswith("```"):
+            flush_para()
+            in_code = not in_code
+            if not in_code:
+                flush_code()
+            i += 1
+            continue
+        if in_code:
+            code_buf.append(ln)
+            i += 1
+            continue
+        if s.startswith("|") and s.endswith("|"):
+            flush_para()
+            rows = []
+            while i < len(lines) and lines[i].strip().startswith("|") and lines[i].strip().endswith("|"):
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                if all(set(c) <= set("-: ") for c in cells):
+                    i += 1
+                    continue
+                rows.append(cells)
+                i += 1
+            _docx_add_table(doc, rows, rtl, acc)
+            continue
+        if s.startswith("# "):
+            flush_para()
+            p = doc.add_paragraph()
+            _docx_bidi(p, rtl)
+            r = p.add_run(re.sub(r"<[^>]*>", "", _clean_md(s[2:])))
+            _docx_set_font(r, "Vazirmatn", 20, True, acc["main"])
+            _docx_border_bottom(p, acc["main"], "12")
+            i += 1
+            continue
+        if s.startswith("## "):
+            flush_para()
+            p = doc.add_paragraph()
+            _docx_bidi(p, rtl)
+            r = p.add_run(re.sub(r"<[^>]*>", "", _clean_md(s[3:])))
+            _docx_set_font(r, "Vazirmatn", 16, True, acc["dark"])
+            _docx_border_bottom(p, acc["dark"], "8")
+            i += 1
+            continue
+        if s.startswith("### ") or s.startswith("#### "):
+            flush_para()
+            lvl = 4 if s.startswith("#### ") else 3
+            p = doc.add_paragraph()
+            _docx_bidi(p, rtl)
+            r = p.add_run(re.sub(r"<[^>]*>", "", _clean_md(s[lvl + 1:])))
+            _docx_set_font(r, "Vazirmatn", 13.5, True, "#1f1f1f")
+            i += 1
+            continue
+        if s in ("---", "***", "___"):
+            flush_para()
+            p = doc.add_paragraph()
+            _docx_border_bottom(p, "#dadce0", "6")
+            i += 1
+            continue
+        if s.startswith("> "):
+            flush_para()
+            p = doc.add_paragraph()
+            _docx_bidi(p, rtl)
+            _docx_add_inline(p, re.sub(r"<[^>]*>", "", s[2:]), size=12, color="#475569")
+            i += 1
+            continue
+        m = re.match(r"^(\s*)([-*+]|\d+[.)])\s+(.*)$", ln)
+        if m:
+            flush_para()
+            indent = len(m.group(1))
+            ordered = bool(re.match(r"^\d+[.)]$", m.group(2)))
+            style = "List Number" if ordered else "List Bullet"
+            p = doc.add_paragraph(style=style)
+            _docx_bidi(p, rtl)
+            p.paragraph_format.left_indent = Cm(0.6 + indent * 0.3)
+            _docx_add_inline(p, re.sub(r"<[^>]*>", "", m.group(3)), size=12)
+            i += 1
+            continue
+        if not s:
+            flush_para()
+            i += 1
+            continue
+        para_buf.append(s)
+        i += 1
+    flush_para()
+    flush_code()
+    doc.core_properties.title = title or "AI Document"
+    out = io.BytesIO()
+    doc.save(out)
+    return out.getvalue()
+
+
+@app.post("/word")
+async def word(body: dict, x_relay_key: str | None = Header(default=None)):
+    _check_key(x_relay_key)
+    text = str(body.get("markdown_text") or body.get("text") or "")
+    if not text.strip():
+        return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+    title = (str(body.get("title") or "").strip() or "AI Document")
+    subtitle = str(body.get("subtitle") or "")
+    author = str(body.get("author") or "")
+    date_label = str(body.get("date_label") or "")
+    lang = str(body.get("lang") or "fa")
+    accent = str(body.get("accent") or "teal")
+    try:
+        data = _md_to_docx(text, title, subtitle, author, date_label, lang, accent)
+        return {
+            "ok": True,
+            "filename": "article.docx",
+            "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "data": base64.b64encode(data).decode(),
+        }
+    except ImportError as e:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": "word engine unavailable: " + str(e)[:200]}, status_code=500)
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=500)
 
